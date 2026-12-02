@@ -4,6 +4,29 @@ import { Hono } from 'hono';
 import { createNeahplusBridge, NeahplusRefused } from '../../server/neahplus.js';
 import { mountNeahplus } from '../../server/neahplusRoutes.js';
 
+const CLOUDFLARE_IP_ALIAS_DOMAIN = 'sslip.io';
+
+/**
+ * Workers fetch cannot target an IP literal. sslip.io provides a public
+ * wildcard DNS name whose A record encodes the requested IPv4 address.
+ * The URL remains HTTP and keeps its original port/path/query; only its
+ * hostname is converted for Cloudflare's outbound Fetch API.
+ */
+const toCloudflareFetchTarget = (url) => {
+  const hostname = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, '');
+  const family = isIP(hostname);
+
+  if (family === 0) return { url, expectedAddress: null };
+  if (family !== 4) {
+    throw new NeahplusRefused('Adresse IP IPv6 directe non prise en charge par la passerelle Cloudflare', 502);
+  }
+
+  const alias = `${hostname.split('.').join('-')}.${CLOUDFLARE_IP_ALIAS_DOMAIN}`;
+  const fetchUrl = new URL(url.toString());
+  fetchUrl.hostname = alias;
+  return { url: fetchUrl, expectedAddress: hostname };
+};
+
 /**
  * Workers does not implement dns.lookup(). Use its supported DNS-over-HTTPS
  * resolver methods and normalize the answers for createPinnedLookup().
@@ -40,41 +63,42 @@ export const createCloudflareResolveHost = ({
 };
 
 /**
- * Cloudflare's HTTP egress proxy only permits public Internet destinations
- * (plus the Worker's own zone origin). We still resolve and validate every
- * destination before fetch; Cloudflare enforces the public-network boundary
- * again at connection time, so a DNS change to a private address is blocked
- * even though Workers' fetch API does not expose a pinned socket lookup.
+ * Cloudflare's global fetch must use public DNS egress for wildcard DNS
+ * aliases that are not part of a zone managed by this account. The
+ * global_fetch_strictly_public and allow_custom_ports compatibility flags
+ * are configured in wrangler.toml for this Pages project.
  *
- * Workers fetch cannot target IP-literal URLs. NEAHPLUS stream URLs are
- * expected to use hostnames (including IP-encoded tvfree.to hostnames).
+ * Every hostname is still resolved and checked before fetch. For IP-literal
+ * sources, the sslip.io DNS answer must exactly match the signed IPv4 target;
+ * this prevents a mismatched alias answer from redirecting the request.
  */
 export const createCloudflareFetchTransport = ({
   fetchImpl = (...args) => fetch(...args),
   blockedHosts = [],
 } = {}) => async ({ url, method, headers, body, lookup, timeoutMs }) => {
-  const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const originalHostname = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, '');
 
-  if (isIP(hostname)) {
-    throw new NeahplusRefused('Destination IP directe non prise en charge par Cloudflare', 502);
-  }
-
-  if (blockedHosts.some((blocked) => hostname === blocked || hostname.endsWith(`.${blocked}`))) {
+  if (blockedHosts.some((blocked) => originalHostname === blocked || originalHostname.endsWith(`.${blocked}`))) {
     throw new NeahplusRefused('Destination NEAHPLUS correspondant au domaine du site refusée', 502);
   }
 
-  // createPinnedLookup validates every DNS answer as a public IP. Workers'
-  // fetch proxy independently blocks private/local network destinations.
-  await new Promise((resolve, reject) => {
-    lookup(hostname, { all: true, verbatim: true }, (error, addresses) => {
+  const { url: fetchUrl, expectedAddress } = toCloudflareFetchTarget(url);
+  const hostname = fetchUrl.hostname.toLowerCase();
+
+  const addresses = await new Promise((resolve, reject) => {
+    lookup(hostname, { all: true, verbatim: true }, (error, resolved) => {
       if (error) reject(error);
-      else if (!Array.isArray(addresses) || addresses.length === 0) {
+      else if (!Array.isArray(resolved) || resolved.length === 0) {
         reject(new Error('Aucune adresse publique pour la destination NEAHPLUS'));
-      } else resolve(addresses);
+      } else resolve(resolved);
     });
   });
 
-  return fetchImpl(url.toString(), {
+  if (expectedAddress && addresses.some(({ address }) => address !== expectedAddress)) {
+    throw new NeahplusRefused('Résolution DNS de l’alias IP NEAHPLUS incohérente', 502);
+  }
+
+  return fetchImpl(fetchUrl.toString(), {
     method,
     headers,
     body: ['GET', 'HEAD'].includes(method) ? undefined : body,
