@@ -86,23 +86,72 @@ test('NEAHPLUS refuses requests that would call back into the same site host', a
   assert.equal(fetchCalls, 0);
 });
 
-test('Cloudflare transport refuses IP-literal stream URLs', async () => {
+test('Cloudflare transport converts a public IPv4 literal to a matching sslip.io hostname', async () => {
+  let receivedUrl;
+  let lookupHostname;
+  const transport = createCloudflareFetchTransport({
+    fetchImpl: async (url) => {
+      receivedUrl = String(url);
+      return new Response('video-playlist');
+    },
+  });
+
+  const response = await transport({
+    url: new URL('http://109.205.187.150:8008/sunshine/token/hls/index.m3u8?live=1'),
+    method: 'GET',
+    headers: new Headers(),
+    lookup: (hostname, _options, callback) => {
+      lookupHostname = hostname;
+      callback(null, [{ address: '109.205.187.150', family: 4 }]);
+    },
+    timeoutMs: 1000,
+  });
+
+  assert.equal(lookupHostname, '109-205-187-150.sslip.io');
+  assert.equal(receivedUrl, 'http://109-205-187-150.sslip.io:8008/sunshine/token/hls/index.m3u8?live=1');
+  assert.equal(await response.text(), 'video-playlist');
+});
+
+test('Cloudflare transport refuses an sslip.io DNS answer that differs from the signed IP', async () => {
+  let fetchCalls = 0;
+  const transport = createCloudflareFetchTransport({
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return new Response('should not be reached');
+    },
+  });
+
+  await assert.rejects(
+    transport({
+      url: new URL('http://109.205.187.150:8008/segment.ts'),
+      method: 'GET',
+      headers: new Headers(),
+      lookup: (_hostname, _options, callback) => {
+        callback(null, [{ address: '1.1.1.1', family: 4 }]);
+      },
+      timeoutMs: 1000,
+    }),
+    /Résolution DNS de l’alias IP NEAHPLUS incohérente/,
+  );
+  assert.equal(fetchCalls, 0);
+});
+
+test('Cloudflare transport still refuses IPv6 literal stream URLs until an IPv6 alias is explicitly supported', async () => {
   const transport = createCloudflareFetchTransport({
     fetchImpl: async () => new Response('should not be reached'),
   });
 
   await assert.rejects(
     transport({
-      url: new URL('https://1.1.1.1/segment.ts'),
+      url: new URL('http://[2606:4700:4700::1111]:8008/segment.ts'),
       method: 'GET',
       headers: new Headers(),
       lookup: () => {},
       timeoutMs: 1000,
     }),
-    /IP directe non prise en charge/,
+    /IPv6 directe non prise en charge/,
   );
 });
-
 
 test('Cloudflare DNS resolver uses supported A and AAAA resolution methods', async () => {
   const resolveHost = createCloudflareResolveHost({
