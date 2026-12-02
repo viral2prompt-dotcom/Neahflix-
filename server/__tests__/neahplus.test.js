@@ -238,10 +238,45 @@ test('redirect to a private literal address is refused', async () => {
   await assert.rejects(bridge.fetchUpstream(fetchOptions(PUBLIC_TARGET)), /Redirection NEAHPLUS non autoris\u00e9e/);
 });
 
-test('redirect to a different host is refused', async () => {
+test('redirect to a different public HTTPS host is followed', async () => {
+  const { transport, calls } = scripted([redirect(302, 'https://vuma.mx/latest/app.js'), ok()]);
+  const bridge = bridgeAt({ transport });
+  const { response, upstream } = await bridge.fetchUpstream(fetchOptions('https://oha.to/vuma/86b681ea5dbdc719/app.js'));
+  assert.equal(response.status, 200);
+  assert.equal(upstream.toString(), 'https://vuma.mx/latest/app.js');
+  assert.equal(calls.length, 2);
+});
+
+test('cross-origin redirects refuse plaintext HTTP destinations', async () => {
   const { transport } = scripted([redirect(302, 'http://other.example/x.ts')]);
   const bridge = bridgeAt({ transport });
   await assert.rejects(bridge.fetchUpstream(fetchOptions(PUBLIC_TARGET)), /Redirection NEAHPLUS non autoris\u00e9e/);
+});
+
+test('credentials are stripped before following a cross-origin redirect', async () => {
+  const calls = [];
+  const transport = async ({ url, headers }) => {
+    calls.push({ url: url.toString(), headers: new Headers(headers) });
+    return calls.length === 1
+      ? redirect(302, 'https://vuma.mx/latest/app.js')
+      : ok();
+  };
+  const bridge = bridgeAt({ transport });
+  await bridge.fetchUpstream({
+    ...fetchOptions('https://oha.to/vuma/app.js'),
+    headers: new Headers({
+      authorization: 'Bearer private-token',
+      cookie: 'session=private',
+      'x-api-key': 'private-key',
+      'x-profile-id': 'profile-123',
+      accept: '*/*',
+    }),
+  });
+  assert.equal(calls[1].headers.has('authorization'), false);
+  assert.equal(calls[1].headers.has('cookie'), false);
+  assert.equal(calls[1].headers.has('x-api-key'), false);
+  assert.equal(calls[1].headers.get('x-profile-id'), 'profile-123');
+  assert.equal(calls[1].headers.get('accept'), '*/*');
 });
 
 test('redirect to a public path on the same origin is followed and checked', async () => {
