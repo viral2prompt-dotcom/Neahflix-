@@ -13,7 +13,10 @@ const CLOUDFLARE_IP_ALIAS_DOMAIN = 'sslip.io';
  * hostname is converted for Cloudflare's outbound Fetch API.
  */
 const toCloudflareFetchTarget = (url) => {
-  const hostname = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, '');
+  const rawHostname = url.hostname.toLowerCase();
+  const hostname = rawHostname.startsWith('[') && rawHostname.endsWith(']')
+    ? rawHostname.slice(1, -1)
+    : rawHostname;
   const family = isIP(hostname);
 
   if (family === 0) return { url, expectedAddress: null };
@@ -76,7 +79,10 @@ export const createCloudflareFetchTransport = ({
   fetchImpl = (...args) => fetch(...args),
   blockedHosts = [],
 } = {}) => async ({ url, method, headers, body, lookup, timeoutMs }) => {
-  const originalHostname = url.hostname.toLowerCase().replace(/^\\[|\\]$/g, '');
+  const rawOriginalHostname = url.hostname.toLowerCase();
+  const originalHostname = rawOriginalHostname.startsWith('[') && rawOriginalHostname.endsWith(']')
+    ? rawOriginalHostname.slice(1, -1)
+    : rawOriginalHostname;
 
   if (blockedHosts.some((blocked) => originalHostname === blocked || originalHostname.endsWith(`.${blocked}`))) {
     throw new NeahplusRefused('Destination NEAHPLUS correspondant au domaine du site refusée', 502);
