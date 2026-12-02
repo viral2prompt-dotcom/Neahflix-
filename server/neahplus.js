@@ -183,14 +183,19 @@ export const createNeahplusBridge = ({
     return JSON.stringify({ ...data, url: streamPath(target.toString()) });
   };
 
+  // Cross-origin redirects are accepted only over HTTPS to public hosts on
+  // approved stream ports. The transport re-resolves and pins every hop,
+  // rejecting private/reserved DNS answers before opening the connection.
   const redirectAllowed = (current, next) =>
-    isHttpUrl(next) && (isTrustedHost(hostOf(next)) ||
-      (next.origin === current.origin && isPublicTarget(next)));
+    isHttpUrl(next) &&
+    isPublicTarget(next) &&
+    (next.origin === current.origin || next.protocol === 'https:');
 
   const fetchUpstream = async ({ url, method, headers, body }) => {
     let current = url;
     let currentMethod = method;
     let currentBody = body;
+    let currentHeaders = new Headers(headers);
     for (let hop = 0; ; hop += 1) {
       if (!isHttpUrl(current) || (!isTrustedHost(hostOf(current)) && !isPublicTarget(current))) {
         throw new NeahplusRefused('Destination NEAHPLUS non autorisée', 502);
@@ -198,7 +203,7 @@ export const createNeahplusBridge = ({
       const response = await transport({
         url: current,
         method: currentMethod,
-        headers,
+        headers: currentHeaders,
         body: currentBody,
         lookup,
         timeoutMs: UPSTREAM_TIMEOUT_MS,
@@ -211,6 +216,20 @@ export const createNeahplusBridge = ({
       if (hop >= MAX_REDIRECTS) throw new NeahplusRefused('Trop de redirections NEAHPLUS', 502);
       const next = new URL(location, current);
       if (!redirectAllowed(current, next)) throw new NeahplusRefused('Redirection NEAHPLUS non autorisée', 502);
+      if (next.origin !== current.origin) {
+        // Never forward credentials from the trusted origin to a different host.
+        currentHeaders = new Headers(currentHeaders);
+        for (const name of [
+          'authorization',
+          'cookie',
+          'proxy-authorization',
+          'x-api-key',
+          'x-auth-token',
+          'x-access-token',
+          'x-access-key',
+          'x-neahplus-gateway-token',
+        ]) currentHeaders.delete(name);
+      }
       if (response.status === 303 || ((response.status === 301 || response.status === 302) && currentMethod === 'POST')) {
         currentMethod = 'GET';
         currentBody = undefined;
